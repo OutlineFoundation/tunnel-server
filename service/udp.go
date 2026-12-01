@@ -26,9 +26,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/shadowsocks/go-shadowsocks2/socks"
 	"golang.getoutline.org/sdk/transport"
 	"golang.getoutline.org/sdk/transport/shadowsocks"
-	"github.com/shadowsocks/go-shadowsocks2/socks"
 
 	"golang.getoutline.org/tunnel-server/internal/slicepool"
 	onet "golang.getoutline.org/tunnel-server/net"
@@ -264,7 +264,26 @@ type AssociationHandleFunc func(ctx context.Context, conn net.Conn)
 // PacketServe listens for UDP packets on the provided [net.PacketConn] and creates
 // and manages NAT associations. It uses a NAT map to track active associations and
 // handles their lifecycle.
-func PacketServe(clientConn net.PacketConn, assocHandle AssociationHandleFunc, metrics NATMetrics) {
+// PacketServeOption configures optional behaviour of [PacketServe].
+type PacketServeOption func(*packetServeConfig)
+
+type packetServeConfig struct {
+	ciphers CipherList
+}
+
+// WithNATKeyCiphers enables access-key-aware NAT keys: associations are keyed by
+// client address *and* access key, instead of client address alone.
+func WithNATKeyCiphers(ciphers CipherList) PacketServeOption {
+	return func(c *packetServeConfig) {
+		c.ciphers = ciphers
+	}
+}
+
+func PacketServe(clientConn net.PacketConn, assocHandle AssociationHandleFunc, metrics NATMetrics, opts ...PacketServeOption) {
+	var cfg packetServeConfig
+	for _, opt := range opts {
+		opt(&cfg)
+	}
 	nm := newNATmap()
 	ctx, contextCancel := context.WithCancel(context.Background())
 	defer contextCancel()
@@ -295,11 +314,32 @@ func PacketServe(clientConn net.PacketConn, assocHandle AssociationHandleFunc, m
 			pkt := &packet{payload: buffer[:n], done: lazySlice.Release}
 
 			// TODO(#19): Include server address in the NAT key as well.
-			assoc := nm.Get(clientAddr.String())
+			//
+			// Keying the NAT map on the client address alone lets an established
+			// association swallow packets that arrive on the same client address
+			// with a different access key. That happens whenever a client reuses a
+			// source port while an association is still alive, and the packet is
+			// then silently dropped (the association decrypts with the wrong key,
+			// or relays to a previous target). Under UDP churn this shows up as
+			// first-packet loss for new sessions.
+			natKey := clientAddr.String()
+			assoc := nm.Get(natKey)
+			if assoc == nil && cfg.ciphers != nil {
+				if udpAddr, ok := clientAddr.(*net.UDPAddr); ok {
+					idSlice := readBufPool.LazySlice()
+					idBuf := idSlice.Acquire()
+					if _, keyID, _, keyErr := findAccessKeyUDP(udpAddr.AddrPort().Addr(), idBuf, pkt.payload, cfg.ciphers, noopLogger()); keyErr == nil {
+						natKey = natKey + "|" + keyID
+					}
+					idSlice.Release()
+				}
+				assoc = nm.Get(natKey)
+			}
 			if assoc == nil {
 				assoc = &association{
 					pc:         clientConn,
 					clientAddr: clientAddr,
+					natKey:     natKey,
 					readCh:     make(chan *packet, 5),
 					doneCh:     make(chan struct{}),
 				}
@@ -309,7 +349,7 @@ func PacketServe(clientConn net.PacketConn, assocHandle AssociationHandleFunc, m
 				}
 
 				var existing bool
-				assoc, existing = nm.Add(clientAddr.String(), assoc)
+				assoc, existing = nm.Add(natKey, assoc)
 				if !existing {
 					metrics.AddNATEntry()
 					go func() {
@@ -321,7 +361,7 @@ func PacketServe(clientConn net.PacketConn, assocHandle AssociationHandleFunc, m
 			}
 			select {
 			case <-assoc.doneCh:
-				nm.Del(clientAddr.String())
+				nm.Del(assoc.natKey)
 			case assoc.readCh <- pkt:
 			default:
 				slog.Debug("Dropping packet due to full read queue")
@@ -347,9 +387,11 @@ type packet struct {
 type association struct {
 	pc         net.PacketConn
 	clientAddr net.Addr
-	readCh     chan *packet
-	doneCh     chan struct{}
-	closeOnce  sync.Once
+	// natKey is the key this association is registered under in the NAT map.
+	natKey    string
+	readCh    chan *packet
+	doneCh    chan struct{}
+	closeOnce sync.Once
 }
 
 var _ net.Conn = (*association)(nil)

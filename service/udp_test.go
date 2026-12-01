@@ -688,3 +688,44 @@ func TestAssociationCloseRaceWithPacketServe(t *testing.T) {
 	// Clean shutdown. If we get here without a panic, the race is fixed.
 	close(clientConn.recv)
 }
+
+// Two access keys sharing one client address (the normal case when a client
+// reuses a source port, or several devices sit behind one NAT) must each get
+// their own association. Keying the NAT map on the client address alone lets
+// the first association swallow the second key's packets.
+func TestPacketServe_NATKeyIncludesAccessKey(t *testing.T) {
+	secrets := []string{"secret-a", "secret-b"}
+	ciphers, err := MakeTestCiphers(secrets)
+	require.NoError(t, err)
+	snapshot := ciphers.SnapshotForClientIP(netip.Addr{})
+	require.Len(t, snapshot, 2)
+	cipherA := snapshot[0].Value.(*CipherEntry).CryptoKey
+	cipherB := snapshot[1].Value.(*CipherEntry).CryptoKey
+
+	handler := NewAssociationHandler(ciphers, nil)
+	clientConn := makePacketConn()
+	targetConn := makePacketConn()
+	handler.SetTargetPacketListener(&packetListener{targetConn})
+	natMetrics := &natTestMetrics{}
+	go PacketServe(clientConn, func(ctx context.Context, conn net.Conn) {
+		handler.HandleAssociation(ctx, conn, &fakeUDPAssociationMetrics{})
+	}, natMetrics, WithNATKeyCiphers(ciphers))
+
+	sendSSPayload(clientConn, &localAddr, cipherA, []byte{1})
+	select {
+	case sent := <-targetConn.send:
+		require.Equal(t, []byte{1}, sent.payload)
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("packet for the first access key was not relayed")
+	}
+
+	sendSSPayload(clientConn, &localAddr, cipherB, []byte{2})
+	select {
+	case sent := <-targetConn.send:
+		require.Equal(t, []byte{2}, sent.payload)
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("packet for the second access key was not relayed")
+	}
+
+	require.Equal(t, 2, natMetrics.natEntriesAdded, "each access key needs its own association")
+}

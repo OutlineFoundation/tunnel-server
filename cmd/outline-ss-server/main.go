@@ -29,13 +29,13 @@ import (
 	"syscall"
 	"time"
 
-	"golang.getoutline.org/sdk/transport"
-	"golang.getoutline.org/sdk/transport/shadowsocks"
-	"golang.getoutline.org/sdk/x/websocket"
 	"github.com/gorilla/handlers"
 	"github.com/lmittmann/tint"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"golang.getoutline.org/sdk/transport"
+	"golang.getoutline.org/sdk/transport/shadowsocks"
+	"golang.getoutline.org/sdk/x/websocket"
 	"golang.org/x/term"
 
 	"golang.getoutline.org/tunnel-server/ipinfo"
@@ -287,7 +287,7 @@ func (s *OutlineServer) runConfig(config Config) (func() error, error) {
 				slog.Info("UDP service started.", "address", pc.LocalAddr().String())
 				go service.PacketServe(pc, func(ctx context.Context, conn net.Conn) {
 					associationHandler.HandleAssociation(ctx, conn, s.serviceMetrics.AddOpenUDPAssociation(conn))
-				}, s.serverMetrics)
+				}, s.serverMetrics, service.WithNATKeyCiphers(ciphers))
 			}
 
 			// Start services with listeners.
@@ -334,7 +334,7 @@ func (s *OutlineServer) runConfig(config Config) (func() error, error) {
 						logger.Info("UDP service started.", "address", pc.LocalAddr().String())
 						go service.PacketServe(pc, func(ctx context.Context, conn net.Conn) {
 							associationHandler.HandleAssociation(ctx, conn, s.serviceMetrics.AddOpenUDPAssociation(conn))
-						}, s.serverMetrics)
+						}, s.serverMetrics, service.WithNATKeyCiphers(ciphers))
 					} else if cfg.WebsocketStream != nil {
 						if _, exists := webServers[cfg.WebsocketStream.WebServer]; !exists {
 							return fmt.Errorf("websocket-stream listener references unknown web server `%s`", cfg.WebsocketStream.WebServer)
